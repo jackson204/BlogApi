@@ -1,0 +1,587 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>怎麼追 code</title>
+<link rel="stylesheet" href="../assets/style.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github.min.css" media="(prefers-color-scheme: light)">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css" media="(prefers-color-scheme: dark)">
+</head>
+<body>
+<main class="page">
+
+<div class="breadcrumb"><a href="../index.html">📚 部落格 Web API 學習筆記</a> / <a href="../index.html#concepts">觀念庫</a> / 讀懂別人的程式</div>
+<h1>怎麼追 code（從一行程式找到它實際執行的地方）</h1>
+<p class="subtitle">打開一個不熟的專案，想知道「這個值怎麼算的」「這個回應哪來的」，要一行一行往下找。這頁整理一套固定的做法：先認出眼前這一行是哪一種，再用對應的方法跳過去。換專案、換框架都照同一套做。</p>
+<div class="tags">
+  <span class="tag">追 code</span><span class="tag">trace</span><span class="tag">移至定義</span><span class="tag">移至實作</span><span class="tag">尋找使用處</span><span class="tag">全文搜尋</span><span class="tag">介面</span><span class="tag">DI</span><span class="tag">Middleware</span><span class="tag">extension method</span><span class="tag">Call Stack</span><span class="tag">file-based app</span>
+</div>
+
+<div class="callout">
+<p>📌 <strong>這一頁的重點</strong></p>
+<ul>
+  <li><strong>追 code 是重複同一個動作</strong>：停在一行，問「這一行接下來會執行到哪裡」，跳過去，再問一次</li>
+  <li><strong>卡住幾乎都是同一個原因</strong>：那一行寫的名字，不是實際執行的東西。最常見的是介面，其次是沒有人呼叫、由框架自動執行的程式</li>
+  <li><strong>解法是先分類</strong>：<a href="#table">第 4 節的對照表</a>列了六種樣子，每一種有固定的跳法</li>
+</ul>
+</div>
+
+<p>範例是一個可以直接執行的單一檔案：存成 <code>demo.cs</code>，用 <code>dotnet run demo.cs</code> 執行（.NET 10）。文中的輸出都是實際執行的結果。行號指的是 <a href="#demo">第 2 節</a>那份完整程式的行號。</p>
+
+<nav class="toc">
+  <strong>目錄</strong>
+  <ol>
+    <li><a href="#pre">要先認得的三樣東西</a></li>
+    <li><a href="#demo">範例：訂餐系統</a></li>
+    <li><a href="#loop">固定流程</a></li>
+    <li><a href="#table">對照表：看到什麼，怎麼跳</a></li>
+    <li><a href="#ex">五個例子，由淺入深</a></li>
+    <li><a href="#stuck">卡住的時候：印出呼叫堆疊</a></li>
+    <li><a href="#trap">容易追錯的地方</a></li>
+    <li><a href="#tools">IDE 的四個動作</a></li>
+  </ol>
+</nav>
+
+<!-- ============================================================ -->
+<h2 id="pre">1. 要先認得的三樣東西</h2>
+<p class="lead">不用懂原理，只要在程式裡<mark class="key">認得出它們的樣子</mark>。三樣在這份筆記都有專門的頁面，這裡只講追 code 時要用到的那一點。</p>
+<div class="table-wrap">
+<table>
+  <tr><th style="width:18%">東西</th><th>在程式裡的樣子</th><th>追 code 時要記住的事</th><th style="width:16%">詳細說明</th></tr>
+  <tr><td>介面與實作</td><td><code>interface IClock</code> 只寫有哪些成員；<code>class SystemClock : IClock</code> 才有內容</td><td>變數的型別是 <code>I</code> 開頭，點進去只會看到空殼，要另外找實作</td><td><a href="csharp-class-object.html">類別與物件</a></td></tr>
+  <tr><td>DI：領取與登記</td><td>領取是建構子的參數；登記是 <code>AddScoped&lt;IClock, SystemClock&gt;()</code></td><td>從領取的地方看不出實際給的是哪個類別，答案在登記的地方</td><td><a href="03a-di-how-it-works.html">03a 依賴注入</a></td></tr>
+  <tr><td>請求管線</td><td><code>app.Use...</code> 排出來的一串關卡</td><td>請求進 Controller 之前會先經過這些關卡，它們不寫在 Controller 裡</td><td>03c Middleware（還沒寫）</td></tr>
+</table>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="demo">2. 範例：訂餐系統</h2>
+<p class="lead">後面五個例子都在追這個小程式。功能只有一個：送出訂單，算出金額後回傳。</p>
+<p>實際的專案會把每個類別放在各自的檔案，所以才需要「跳」。這裡為了能用一個指令執行，全部放在同一個檔案，用註解分段。先執行看結果，程式不用現在讀懂。</p>
+<pre><code class="language-csharp">#:sdk Microsoft.NET.Sdk.Web
+#:property PublishAot=false
+
+using Microsoft.AspNetCore.Mvc;
+
+var builder = WebApplication.CreateBuilder(args);
+
+// 設定：實際專案會寫在 appsettings.json，這裡為了只有一個檔案，直接寫在程式裡
+builder.Configuration.AddInMemoryCollection(new Dictionary&lt;string, string?&gt;
+{
+    ["Shop:OpenHour"] = "10",
+    ["Shop:CloseHour"] = "22",
+});
+
+// 登記：有人要左邊的介面，就給右邊的類別
+builder.Services.AddControllers();
+builder.Services.AddSingleton&lt;IClock, SystemClock&gt;();
+builder.Services.AddScoped&lt;IOrderService, OrderService&gt;();
+builder.Services.AddScoped&lt;IDiscountService&gt;(sp =&gt; new DiscountService(new DiscountOption
+{
+    VipRate = 0.9m,
+    MinAmount = 500,
+}));
+
+var app = builder.Build();
+
+// 請求管線：由上到下就是請求經過的順序
+app.UseMiddleware&lt;BusinessHoursMiddleware&gt;();
+app.MapControllers();
+
+app.Run("http://localhost:5080");
+
+// ── Controller ─────────────────────────────────────────────
+[ApiController]
+[Route("api/orders")]
+public class OrderController : ControllerBase
+{
+    private readonly IOrderService _orders;
+
+    public OrderController(IOrderService orders)
+    {
+        _orders = orders;
+    }
+
+    [HttpPost]
+    public OrderResult Create(CreateOrderRequest request)
+    {
+        return _orders.Create(request);
+    }
+}
+
+public record OrderItem(string Name, decimal UnitPrice, int Quantity);
+public record CreateOrderRequest(bool IsVip, List&lt;OrderItem&gt; Items);
+public record OrderResult(decimal Subtotal, decimal Total, DateTime CreatedAt);
+
+// ── 訂單 ───────────────────────────────────────────────────
+public interface IOrderService
+{
+    OrderResult Create(CreateOrderRequest request);
+}
+
+public class OrderService : IOrderService
+{
+    private readonly IDiscountService _discount;
+    private readonly IClock _clock;
+
+    public OrderService(IDiscountService discount, IClock clock)
+    {
+        _discount = discount;
+        _clock = clock;
+    }
+
+    public OrderResult Create(CreateOrderRequest request)
+    {
+        var subtotal = PriceHelper.Sum(request.Items);
+        var total = _discount.Apply(subtotal, request.IsVip);
+
+        return new OrderResult(subtotal, total, _clock.Now.ToShopTime());
+    }
+}
+
+// ── 金額 ───────────────────────────────────────────────────
+public static class PriceHelper
+{
+    public static decimal Sum(IEnumerable&lt;OrderItem&gt; items)
+    {
+        return items.Sum(x =&gt; RoundPrice(x.UnitPrice * x.Quantity));
+    }
+
+    private static decimal RoundPrice(decimal value)
+    {
+        return Math.Round(value, 0);
+    }
+}
+
+public interface IDiscountService
+{
+    decimal Apply(decimal total, bool isVip);
+}
+
+public class DiscountOption
+{
+    public decimal VipRate { get; set; }
+    public decimal MinAmount { get; set; }
+}
+
+public class DiscountService : IDiscountService
+{
+    private readonly DiscountOption _option;
+
+    public DiscountService(DiscountOption option)
+    {
+        _option = option;
+    }
+
+    public decimal Apply(decimal total, bool isVip)
+    {
+        if (isVip == false || total &lt; _option.MinAmount)
+        {
+            return total;
+        }
+
+        return total * _option.VipRate;
+    }
+}
+
+// ── 時間 ───────────────────────────────────────────────────
+public interface IClock
+{
+    DateTime Now { get; }
+}
+
+public class SystemClock : IClock
+{
+    public DateTime Now =&gt; DateTime.UtcNow;
+}
+
+public static class TimeExtensions
+{
+    public static DateTime ToShopTime(this DateTime utc)
+    {
+        return utc.AddHours(8);
+    }
+}
+
+// ── 關卡 ───────────────────────────────────────────────────
+public class BusinessHoursMiddleware
+{
+    private readonly RequestDelegate _next;
+    private readonly IClock _clock;
+    private readonly int _openHour;
+    private readonly int _closeHour;
+
+    public BusinessHoursMiddleware(RequestDelegate next, IClock clock, IConfiguration configuration)
+    {
+        _next = next;
+        _clock = clock;
+        _openHour = configuration.GetValue&lt;int&gt;("Shop:OpenHour");
+        _closeHour = configuration.GetValue&lt;int&gt;("Shop:CloseHour");
+    }
+
+    public async Task InvokeAsync(HttpContext context)
+    {
+        var hour = _clock.Now.ToShopTime().Hour;
+        if (hour &lt; _openHour || hour &gt;= _closeHour)
+        {
+            context.Response.StatusCode = 403;
+            context.Response.ContentType = "text/plain; charset=utf-8";
+            await context.Response.WriteAsync("本店已打烊");
+            return;
+        }
+
+        await _next(context);
+    }
+}</code></pre>
+<p>執行之後，另開一個終端機送一張訂單。下面是 <code>.http</code> 檔的寫法，Rider 與 Visual Studio 都可以直接按執行：</p>
+<pre><code class="nohighlight">POST http://localhost:5080/api/orders
+Content-Type: application/json
+
+{
+  "isVip": true,
+  "items": [
+    { "name": "牛肉麵", "unitPrice": 180, "quantity": 2 },
+    { "name": "滷味拼盤", "unitPrice": 160, "quantity": 1 }
+  ]
+}</code></pre>
+<pre><code class="nohighlight">HTTP/1.1 200 OK
+
+{"subtotal":520,"total":468.0,"createdAt":"2026-12-03T11:13:38.0887618Z"}</code></pre>
+<p>這是台北時間上午 11:13 送出的結果。光看這個回應就有三個可以問的問題，後面的例子各追一個：</p>
+<div class="table-wrap">
+<table>
+  <tr><th>問題</th><th>在哪個例子</th></tr>
+  <tr><td><code>subtotal</code> 的 520 怎麼加出來的</td><td><a href="#ex1">例一</a></td></tr>
+  <tr><td><code>total</code> 為什麼是 468</td><td><a href="#ex2">例二</a></td></tr>
+  <tr><td><code>createdAt</code> 為什麼是 11:13</td><td><a href="#ex3">例三</a></td></tr>
+</table>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="loop">3. 固定流程</h2>
+<dl class="keycard">
+  <dt>目的</dt><dd>讓追 code 有固定的步驟，不靠運氣亂點</dd>
+  <dt>記住</dt><dd>先寫下要回答的問題；每跳一次就記下檔案與行號</dd>
+</dl>
+<ol>
+  <li><strong>先講清楚要回答什麼問題。</strong>例如「<code>total</code> 為什麼是 468」。沒有問題就會一直往下追、停不下來</li>
+  <li><strong>找起點。</strong>從手上有的東西開始找：網址、畫面上的文字、錯誤訊息、欄位名稱。用全文搜尋找到它出現在哪一行</li>
+  <li><strong>一次看一行，判斷它是哪一種。</strong>對照第 4 節的表</li>
+  <li><strong>照那一種的方法跳過去，記下檔案與行號</strong></li>
+  <li><strong>重複 3、4，直到碰到終點。</strong>終點是：讀寫資料庫、呼叫外部服務、讀設定、回傳結果，或是已經能回答第 1 步的問題</li>
+</ol>
+<p>方向有兩種，用的工具不同：</p>
+<div class="table-wrap">
+<table>
+  <tr><th>方向</th><th>在問什麼</th><th>用什麼</th></tr>
+  <tr><td>往下追</td><td>這一行接下來會執行到哪裡</td><td>移至定義、移至實作</td></tr>
+  <tr><td>往回追</td><td>誰呼叫這個方法；這個值是誰給的</td><td>尋找使用處、全文搜尋</td></tr>
+</table>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="table">4. 對照表：看到什麼，怎麼跳</h2>
+<dl class="keycard">
+  <dt>目的</dt><dd>看到一行程式，知道該用哪一種方法跳到下一站</dd>
+  <dt>記住</dt><dd>IDE 能直接跳的只有「有名字、編譯器認得」的關係；介面的登記、框架自動執行的程式、字串，要靠搜尋</dd>
+</dl>
+<p class="lead">由上到下愈來愈難。A 和 F 用 IDE 一個動作就到，其他幾種要多繞一步或靠搜尋。</p>
+<div class="table-wrap">
+<table>
+  <tr><th>#</th><th>看到的樣子</th><th>怎麼跳</th><th>範例裡的例子</th></tr>
+  <tr><td>A</td><td><strong>直接呼叫具體的東西</strong><br><code>類別.方法()</code>、<code>new 類別().方法()</code>、同一個類別裡的方法</td><td>對方法用「移至定義」</td><td><code>PriceHelper.Sum(...)</code><br><a href="#ex1">例一</a></td></tr>
+  <tr><td>B</td><td><strong>透過介面呼叫</strong><br>變數的型別是 <code>IXxx</code></td><td>四步：看型別 → 看它從哪傳進來 → 找誰登記成這個介面 → 開實作。只有一個實作時，「移至實作」可以直接到</td><td><code>_discount.Apply(...)</code><br><a href="#ex2">例二</a></td></tr>
+  <tr><td>C</td><td><strong>登記時帶了設定</strong><br><code>new Xxx(new XxxOption { ... })</code></td><td>實作裡出現 <code>_option.某某</code> 這類「值不在這裡」的東西時，回到登記的地方看傳了什麼。「移至實作」會跳過這一步</td><td><code>VipRate = 0.9m</code><br><a href="#ex2">例二</a></td></tr>
+  <tr><td>D</td><td><strong>沒有人呼叫的程式</strong><br>middleware、filter、attribute、背景工作</td><td>「尋找使用處」找不到呼叫者。改搜尋<strong>類別名稱</strong>，找到它被排進去的地方，同時看順序與套用範圍</td><td><code>BusinessHoursMiddleware</code><br><a href="#ex4">例四</a></td></tr>
+  <tr><td>E</td><td><strong>用字串接起來的東西</strong><br>設定鍵、路由、header 與 cookie 名稱、資料表名、錯誤訊息</td><td>編譯器不認得字串之間的關係，IDE 跳不了。對那個字串做全文搜尋，寫的人與讀的人都會出現</td><td><code>"Shop:OpenHour"</code><br><a href="#ex5">例五</a></td></tr>
+  <tr><td>F</td><td><strong>掛在別人身上的方法</strong><br><code>時間.ToShopTime()</code>，但那個型別本身沒有這個方法</td><td>這是擴充方法。「移至定義」可以到，會跳到另一個 static 類別</td><td><code>.ToShopTime()</code><br><a href="#ex3">例三</a></td></tr>
+</table>
+</div>
+<p>B 和 D 的做法到哪裡都一樣，但要搜尋的字串隨框架改變。換到新專案時，先找出這兩個問題的答案：</p>
+<div class="table-wrap">
+<table>
+  <tr><th>要先弄清楚的問題</th><th>常見的寫法與搜尋字串</th></tr>
+  <tr><td>介面在哪裡登記成實作</td><td>ASP.NET Core 內建的 DI：搜尋介面名稱，找 <code>AddScoped</code>、<code>AddSingleton</code>、<code>AddTransient</code> 那一行，通常在 <code>Program.cs</code>。<br>其他容器的寫法不同，例如 Autofac 是 <code>.As&lt;IXxx&gt;()</code>。<br>有些專案會自動掃描登記，找不到登記的那一行，這時搜尋 <code>: IXxx</code> 直接找實作</td></tr>
+  <tr><td>關卡的順序寫在哪</td><td>ASP.NET Core：<code>Program.cs</code> 的 <code>app.Use...</code>，由上到下就是順序</td></tr>
+</table>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="ex">5. 五個例子，由淺入深</h2>
+<p>每個例子最後都有一段「追蹤紀錄」，示範邊追邊記的寫法。程式裡的顏色：<span class="hl a">藍色</span>是起點那一行，<span class="hl b">綠色</span>是追到的答案。</p>
+
+<h3 id="ex1">例一：直接呼叫（對照表 A）</h3>
+<p><strong>問題</strong>：<code>subtotal</code> 的 520 怎麼加出來的。</p>
+<p><strong>起點</strong>：搜尋 <code>subtotal</code>，找到第 75 行。</p>
+<pre><code class="nohighlight"><span class="hl a">var subtotal = PriceHelper.Sum(request.Items);</span>              // 第 75 行</code></pre>
+<p><strong>判斷</strong>：<code>PriceHelper</code> 大寫開頭、前面沒有底線，不是變數，是類別名稱直接接方法。<mark class="key">寫的名字就是實際執行的東西</mark>，這是最單純的一種。</p>
+<p><strong>怎麼跳</strong>：對 <code>Sum</code> 用「移至定義」，到第 85 行。</p>
+<pre><code class="nohighlight">public static decimal Sum(IEnumerable&lt;OrderItem&gt; items)     // 第 85 行
+{
+    <span class="hl b">return items.Sum(x =&gt; RoundPrice(x.UnitPrice * x.Quantity));</span>
+}</code></pre>
+<p>單價乘數量，四捨五入後加總：180 × 2 + 160 × 1 = 520。裡面的 <code>RoundPrice</code> 是同一個類別的方法，也是 A，一樣用「移至定義」。</p>
+<pre><code class="nohighlight">問題：subtotal 的 520 怎麼來的
+demo.cs:75   PriceHelper.Sum(request.Items)        ← static，移至定義
+demo.cs:85   單價 × 數量，四捨五入後加總            ← 回傳結果，終點</code></pre>
+
+<h3 id="ex2">例二：介面，以及登記時帶的設定（對照表 B、C）</h3>
+<p><strong>問題</strong>：小計 520，<code>total</code> 為什麼是 468。</p>
+<p><strong>起點</strong>：第 75 行的下一行。</p>
+<pre><code class="nohighlight"><span class="hl a">var total = _discount.Apply(subtotal, request.IsVip);</span>       // 第 76 行</code></pre>
+<p><strong>判斷</strong>：<code>_discount</code> 小寫開頭加底線，是這個類別的欄位。要先知道它的型別，分四步。</p>
+<p><strong>第 1 步：看型別。</strong>往上找欄位的宣告。</p>
+<pre><code class="nohighlight">private readonly <span class="hl a">IDiscountService</span> _discount;                // 第 64 行</code></pre>
+<p>是介面。這時對 <code>Apply</code> 用「移至定義」，只會到第 96 行的 <code>interface IDiscountService</code>，裡面只有一行簽章，沒有計算。</p>
+<p><strong>第 2 步：看它從哪傳進來。</strong></p>
+<pre><code class="nohighlight">public OrderService(<span class="hl a">IDiscountService discount</span>, IClock clock)  // 第 67 行
+{
+    _discount = discount;</code></pre>
+<p>是建構子的參數，代表是 DI 容器給的。</p>
+<p><strong>第 3 步：找誰登記成這個介面。</strong>搜尋 <code>IDiscountService</code>，在結果裡找有 <code>Add</code> 開頭的那一行。</p>
+<pre><code class="nohighlight">builder.Services.AddScoped&lt;IDiscountService&gt;(sp =&gt; new <span class="hl b">DiscountService</span>(new DiscountOption   // 第 19 行
+{
+    <span class="hl b">VipRate = 0.9m,</span>
+    <span class="hl b">MinAmount = 500,</span>
+}));</code></pre>
+<p>這一行給了兩個答案：實作是 <code>DiscountService</code>，而且建立時帶了一組設定。</p>
+<p><strong>第 4 步：開實作。</strong></p>
+<pre><code class="nohighlight">public decimal Apply(decimal total, bool isVip)             // 第 116 行
+{
+    if (isVip == false || total &lt; _option.MinAmount)
+    {
+        return total;
+    }
+
+    return total * _option.VipRate;
+}</code></pre>
+<p>只看這一段，不知道 <code>_option.MinAmount</code> 和 <code>_option.VipRate</code> 是多少。值在第 3 步看到的登記裡：滿 500 元的 VIP 乘 0.9。520 × 0.9 = 468。</p>
+<p>改兩種訂單再送一次，確認讀到的規則是對的：</p>
+<div class="table-wrap">
+<table>
+  <tr><th>訂單</th><th>實際回應</th><th>對應規則</th></tr>
+  <tr><td>VIP，520 元</td><td><code>"subtotal":520,"total":468.0</code></td><td>VIP 且滿 500，乘 0.9</td></tr>
+  <tr><td>VIP，360 元（只點牛肉麵）</td><td><code>"subtotal":360,"total":360</code></td><td>沒滿 <code>MinAmount</code>，原價</td></tr>
+  <tr><td>不是 VIP，520 元</td><td><code>"subtotal":520,"total":520</code></td><td><code>isVip == false</code>，原價</td></tr>
+</table>
+</div>
+<div class="callout warn">
+<p>💡 「移至實作」可以從 <code>Apply</code> 直接跳到第 4 步，但會<strong>漏掉第 3 步</strong>。這個例子的規則有一半寫在登記的地方，漏掉就回答不了「打幾折」。看到實作裡有 <code>_option</code>、<code>_setting</code>、<code>_config</code> 這類欄位，就回頭找登記的那一行。</p>
+</div>
+<pre><code class="nohighlight">問題：total 為什麼是 468
+demo.cs:76    _discount.Apply(subtotal, request.IsVip)
+demo.cs:64    型別是 IDiscountService                 ← 介面
+demo.cs:67    由建構子傳入                            ← 容器給的
+demo.cs:19    new DiscountService(new DiscountOption { VipRate = 0.9m, MinAmount = 500 })
+                                                      ← 搜尋 IDiscountService，找 Add 開頭的那一行
+demo.cs:116   滿 MinAmount 的 VIP 乘上 VipRate         ← 回傳結果，終點</code></pre>
+
+<h3 id="ex3">例三：從網址一路追到取值（對照表 B、F）</h3>
+<p><strong>問題</strong>：<code>createdAt</code> 為什麼是 11:13。這一題假設手上只有網址 <code>POST /api/orders</code>，還不知道程式在哪。</p>
+<p><strong>第 1 步：用網址找起點。</strong>搜尋網址的一段 <code>api/orders</code>。</p>
+<pre><code class="nohighlight">[Route("<span class="hl a">api/orders</span>")]                                       // 第 35 行
+public class OrderController : ControllerBase
+{
+    ...
+    [HttpPost]                                               // 第 45 行
+    public OrderResult Create(CreateOrderRequest request)
+    {
+        return _orders.Create(request);                      // 第 48 行
+    }</code></pre>
+<p>類別上的 <code>[Route]</code> 加上方法上的 <code>[HttpPost]</code>，就是 <code>POST /api/orders</code>。</p>
+<p><strong>第 2 步：第 48 行是介面（B）。</strong><code>_orders</code> 的型別是 <code>IOrderService</code>，由建構子傳入。搜尋 <code>IOrderService</code> 找登記，在第 18 行：<code>AddScoped&lt;IOrderService, OrderService&gt;()</code>。實作是 <code>OrderService</code>，它的 <code>Create</code> 在第 73 行。</p>
+<p><strong>第 3 步：找到產生 <code>createdAt</code> 的那一行。</strong></p>
+<pre><code class="nohighlight">return new OrderResult(subtotal, total, <span class="hl a">_clock.Now.ToShopTime()</span>);   // 第 78 行</code></pre>
+<p>這一行由左到右有兩種，要拆開追。</p>
+<p><strong>第 4 步：<code>_clock.Now</code> 是介面（B）。</strong>型別 <code>IClock</code>，登記在第 17 行：<code>AddSingleton&lt;IClock, SystemClock&gt;()</code>。開 <code>SystemClock</code>：</p>
+<pre><code class="nohighlight">public DateTime Now =&gt; <span class="hl b">DateTime.UtcNow</span>;                      // 第 135 行</code></pre>
+<p>拿到的是 UTC 時間。送出的當下 UTC 是 03:13，還不是回應裡的 11:13。</p>
+<p><strong>第 5 步：<code>.ToShopTime()</code> 是掛在別人身上的方法（F）。</strong><code>DateTime</code> 是 .NET 內建的型別，本身沒有 <code>ToShopTime</code>，所以是別人加上去的擴充方法。對它用「移至定義」：</p>
+<pre><code class="nohighlight">public static DateTime ToShopTime(<span class="hl a">this</span> DateTime utc)         // 第 140 行
+{
+    <span class="hl b">return utc.AddHours(8);</span>
+}</code></pre>
+<p>參數前面的 <code>this</code> 是擴充方法的記號，寫法見「<a href="csharp-delegates-signature.html">看懂方法簽章</a>」。答案在這裡：固定加 8 小時，03:13 變成 11:13。</p>
+<pre><code class="nohighlight">問題：createdAt 為什麼是 11:13
+POST /api/orders
+demo.cs:35,45  [Route("api/orders")] + [HttpPost]        ← 搜尋網址
+demo.cs:48     _orders.Create(request)                   ← 介面
+demo.cs:18     AddScoped&lt;IOrderService, OrderService&gt;    ← 搜尋 IOrderService
+demo.cs:78     _clock.Now.ToShopTime()                   ← 拆成兩段
+demo.cs:17       AddSingleton&lt;IClock, SystemClock&gt;       ← 搜尋 IClock
+demo.cs:135      DateTime.UtcNow                         ← UTC 時間
+demo.cs:140      AddHours(8)                             ← 擴充方法，終點</code></pre>
+
+<h3 id="ex4">例四：沒有人呼叫的程式（對照表 D）</h3>
+<p><strong>問題</strong>：晚上十點後送訂單，收到的不是訂單結果：</p>
+<pre><code class="nohighlight">HTTP/1.1 403 Forbidden
+Content-Type: text/plain; charset=utf-8
+
+本店已打烊</code></pre>
+<p>可是 <code>OrderController</code> 和 <code>OrderService</code> 從頭讀到尾，都沒有檢查時間的程式。這個回應是哪裡來的。</p>
+<p>（要在白天重現：把第 12 行的 <code>"22"</code> 改成比現在早的小時，重新執行。上面的回應是上午 11 點把它改成 <code>"11"</code> 得到的。）</p>
+<p><strong>起點</strong>：手上有的是那一句錯誤訊息。搜尋 <code>本店已打烊</code>，找到第 169 行。</p>
+<pre><code class="nohighlight">public async Task InvokeAsync(HttpContext context)          // 第 162 行
+{
+    var hour = _clock.Now.ToShopTime().Hour;
+    if (hour &lt; _openHour || hour &gt;= _closeHour)
+    {
+        context.Response.StatusCode = 403;
+        context.Response.ContentType = "text/plain; charset=utf-8";
+        <span class="hl a">await context.Response.WriteAsync("本店已打烊");</span>
+        return;                    // 沒有呼叫 _next，請求到這裡就結束
+    }
+
+    await _next(context);          // 放行，交給下一關
+}</code></pre>
+<p><strong>判斷</strong>：對 <code>InvokeAsync</code> 用「尋找使用處」，找不到任何呼叫它的程式。這不代表它沒在用，<mark class="key">是框架在呼叫</mark>。線索有兩個：類別名稱以 <code>Middleware</code> 結尾，裡面有 <code>_next</code>。</p>
+<p><strong>怎麼跳</strong>：改搜尋類別名稱 <code>BusinessHoursMiddleware</code>，找到它被排進管線的地方。</p>
+<pre><code class="nohighlight"><span class="hl b">app.UseMiddleware&lt;BusinessHoursMiddleware&gt;();</span>               // 第 28 行
+app.MapControllers();                                        // 第 29 行</code></pre>
+<p>排進去的地方要讀三件事：</p>
+<div class="table-wrap">
+<table>
+  <tr><th>要讀什麼</th><th>這個例子的答案</th><th>怎麼確認</th></tr>
+  <tr><td>順序</td><td>排在 <code>MapControllers</code> 之前，所以請求先到這一關，被擋下來就進不了 Controller</td><td>打烊時 <code>OrderController</code> 完全沒有執行</td></tr>
+  <tr><td>套用範圍</td><td>沒有任何條件，所有請求都會經過</td><td>打烊時送 <code>GET /</code>（根本沒有這支 API）也是回 403「本店已打烊」，不是 404</td></tr>
+  <tr><td>有幾個地方排進去</td><td>搜尋結果只有這一筆</td><td>專案有好幾個啟動程式時，每一筆都要看</td></tr>
+</table>
+</div>
+<p>同一類的其他樣子，共通點都是「找不到呼叫它的那一行」：</p>
+<div class="table-wrap">
+<table>
+  <tr><th>樣子</th><th>怎麼認</th><th>去哪裡找它什麼時候執行</th></tr>
+  <tr><td>filter</td><td>類別實作 <code>IActionFilter</code> 這類框架的介面</td><td>搜尋類別名稱，找到把它加進去的那一行</td></tr>
+  <tr><td>attribute</td><td>方法或類別上面的 <code>[Xxx]</code></td><td>標記自己不做事，要找「誰在讀它」，見「<a href="csharp-attribute.html">Attribute</a>」</td></tr>
+  <tr><td>背景工作</td><td><code>Task.Run(...)</code>、繼承 <code>BackgroundService</code> 的類別</td><td>它的執行時機與你正在追的請求無關，要另外追</td></tr>
+</table>
+</div>
+<pre><code class="nohighlight">問題：「本店已打烊」是哪裡回的
+demo.cs:169   WriteAsync("本店已打烊")                   ← 搜尋錯誤訊息
+demo.cs:162   BusinessHoursMiddleware.InvokeAsync        ← 尋找使用處：沒有呼叫者
+demo.cs:28    app.UseMiddleware&lt;BusinessHoursMiddleware&gt; ← 搜尋類別名稱
+              排在 MapControllers 之前，所有請求都經過   ← 終點</code></pre>
+
+<h3 id="ex5">例五：往回追（對照表 E）</h3>
+<p>往回追有兩種情況。</p>
+<p><strong>情況一：有名字可以找。</strong>問題：想改 <code>ToShopTime()</code> 的算法，會影響哪些地方。對第 140 行的方法用「尋找使用處」，得到兩筆：</p>
+<div class="table-wrap">
+<table>
+  <tr><th>位置</th><th>用途</th></tr>
+  <tr><td>第 78 行，<code>OrderService.Create</code></td><td>訂單的建立時間</td></tr>
+  <tr><td>第 164 行，<code>BusinessHoursMiddleware.InvokeAsync</code></td><td>判斷現在是不是營業時間</td></tr>
+</table>
+</div>
+<p>所以這個修改會同時影響訂單時間與打烊判斷。方法、類別、屬性這些有名字的東西，IDE 都找得到。</p>
+<p><strong>情況二：只有字串。</strong>問題：例四的 <code>_openHour</code> 是多少、誰決定的。往上看它在哪裡被設定：</p>
+<pre><code class="nohighlight">_openHour = configuration.GetValue&lt;int&gt;(<span class="hl a">"Shop:OpenHour"</span>);    // 第 158 行</code></pre>
+<p><code>"Shop:OpenHour"</code> 是字串。IDE 不知道這個字串和誰有關，「移至定義」沒有用。對 <code>OpenHour</code> 做全文搜尋，除了第 158 行，還會找到：</p>
+<pre><code class="nohighlight">builder.Configuration.AddInMemoryCollection(new Dictionary&lt;string, string?&gt;
+{
+    <span class="hl b">["Shop:OpenHour"] = "10",</span>                                 // 第 11 行
+    ["Shop:CloseHour"] = "22",
+});</code></pre>
+<p>答案是 10。兩件要注意的事：</p>
+<ul>
+  <li><strong>搜尋範圍要包含非程式的檔案。</strong>實際專案的設定多半寫在 <code>appsettings.json</code>，不在 <code>.cs</code> 裡</li>
+  <li><strong>搜 <code>OpenHour</code>，不要搜整串 <code>Shop:OpenHour</code>。</strong><code>appsettings.json</code> 是巢狀的寫法，<code>"Shop": { "OpenHour": 10 }</code>，冒號兩邊分開寫，搜整串會找不到。字串類的東西常有「兩邊寫法不完全一樣」的情況，搜不到就縮短關鍵字再搜一次</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="stuck">6. 卡住的時候：印出呼叫堆疊</h2>
+<dl class="keycard">
+  <dt>目的</dt><dd>讀不出來的時候，讓執行中的程式列出它實際走過的路</dd>
+  <dt>記住</dt><dd>呼叫堆疊由下往上讀，就是誰呼叫誰</dd>
+</dl>
+<p class="lead">對照表裡找不到對應的種類、不知道是誰呼叫進來的時候，<mark class="key">讓程式自己告訴你它走過哪些地方</mark>。這個方法不需要懂那個框架。</p>
+<p>在想查的地方加一行，印出「程式是經過哪些方法才走到這裡的」。這裡加在 <code>DiscountService.Apply</code> 的第一行：</p>
+<pre><code class="nohighlight">public decimal Apply(decimal total, bool isVip)
+{
+    <span class="hl a">Console.WriteLine(Environment.StackTrace);</span>
+
+    if (isVip == false || total &lt; _option.MinAmount)</code></pre>
+<p>重新執行，送一張訂單，執行 <code>dotnet run</code> 的那個視窗會印出下面的內容。原始輸出有 46 行，這裡只留看得懂的幾行，省略的地方標了出來，檔案路徑也縮短了：</p>
+<pre><code class="nohighlight">   at System.Environment.get_StackTrace()
+   at <span class="hl b">DiscountService.Apply</span>(Decimal total, Boolean isVip) in demo.cs:line 118
+   at <span class="hl b">OrderService.Create</span>(CreateOrderRequest request) in demo.cs:line 76
+   at <span class="hl b">OrderController.Create</span>(CreateOrderRequest request) in demo.cs:line 48
+   …（省略 15 行，幾乎都是 Microsoft.AspNetCore.Mvc 開頭）
+   at Microsoft.AspNetCore.Routing.EndpointMiddleware.Invoke(HttpContext httpContext)
+   at <span class="hl b">BusinessHoursMiddleware.InvokeAsync</span>(HttpContext context) in demo.cs:line 175
+   …
+   at Microsoft.AspNetCore.Authorization.AuthorizationMiddleware.Invoke(HttpContext context)
+   …
+   at Microsoft.AspNetCore.Authentication.AuthenticationMiddleware.Invoke(HttpContext context)
+   …（省略到最後，都是 Kestrel 與執行緒相關）</code></pre>
+<p><strong>由下往上讀</strong>，就是「誰呼叫誰」：最上面是現在的位置，愈往下愈早。從這份輸出讀得到三件事：</p>
+<ul>
+  <li><strong>例二、例三追出來的路徑是對的。</strong><code>OrderController.Create</code> → <code>OrderService.Create</code> → <code>DiscountService.Apply</code>，連行號都有</li>
+  <li><strong>例四的關卡真的包在 Controller 外面。</strong><code>BusinessHoursMiddleware.InvokeAsync</code> 在 <code>OrderController.Create</code> 的下方，代表是它先執行，再由它的 <code>_next</code> 一路走到 Controller</li>
+  <li><strong>有兩關不在 <code>demo.cs</code> 裡。</strong><code>AuthenticationMiddleware</code> 與 <code>AuthorizationMiddleware</code> 排在 <code>BusinessHoursMiddleware</code> 更下方，可是 <code>demo.cs</code> 沒有寫 <code>UseAuthentication</code> 或 <code>UseAuthorization</code>。它們是框架自己加的。只讀程式找不到這件事，跑了才看得到</li>
+</ul>
+<p>在 IDE 裡下中斷點，看「呼叫堆疊」（Call Stack）視窗，得到的是同一份資料，還可以點任何一行跳過去。印出來的做法適合不方便下中斷點的時候。看完記得把那一行刪掉。</p>
+<p>其他卡住時的做法：</p>
+<div class="table-wrap">
+<table>
+  <tr><th>狀況</th><th>做法</th></tr>
+  <tr><td>同一個介面有好幾個實作，不知道是哪一個</td><td>回到登記的地方看。還是分不出來就下中斷點，把滑鼠移到變數上，看它實際的型別</td></tr>
+  <tr><td>跑不起來</td><td>找 log。把 log 裡固定不變的那段文字拿去全文搜尋，可以找到寫 log 的那一行，從那裡往回追</td></tr>
+  <tr><td>想知道一個類別怎麼用</td><td>找它的測試。測試會列出它需要的每一個相依，以及預期的輸入與輸出</td></tr>
+  <tr><td>追到套件或框架內部</td><td>先停。多數時候不必看內部，查那個方法的文件就夠。上面堆疊裡省略的那些行就是這種</td></tr>
+  <tr><td>追了很久，忘記原本要問什麼</td><td>回去看第 3 節第 1 步寫下的問題。和問題無關的分支先記下位置，不要進去</td></tr>
+</table>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="trap">7. 容易追錯的地方</h2>
+<div class="table-wrap">
+<table>
+  <tr><th>錯在哪</th><th>例子</th><th>怎麼避免</th></tr>
+  <tr><td><strong>相信名稱，沒看程式</strong></td><td><code>ToShopTime()</code> 的名字看起來會依店家的設定換時區，實際是固定加 8 小時。而且回應裡的 <code>createdAt</code> 是 <code>…T11:13:38…Z</code>，結尾的 <code>Z</code> 代表 UTC，但 11:13 是台北時間。<code>AddHours</code> 只改了數字，沒有改「這是哪個時區」的標記</td><td>名稱與註解當線索用，結論以讀到的程式和實際的輸出為準</td></tr>
+  <tr><td><strong>只看 Controller，漏掉前面的關卡</strong></td><td>例四：只讀 Controller 與 Service，永遠找不到「本店已打烊」是哪來的</td><td>行為對不上時，去讀 <code>Program.cs</code> 的管線順序</td></tr>
+  <tr><td><strong>用推論補上沒看到的那一段</strong></td><td>例三：看到 <code>_clock.Now</code> 就認定是本機時間，沒有打開 <code>SystemClock</code>，其實它回的是 UTC</td><td>沒讀到或沒跑過的部分，在紀錄上標明是推測。能跑就跑一次</td></tr>
+  <tr><td><strong>登記的地方有條件</strong></td><td>登記寫在 <code>if (builder.Environment.IsDevelopment())</code> 裡面時，本機與正式環境拿到的實作可能不同。範例裡沒有這種寫法，實際專案常見</td><td>登記那一行外面有 <code>if</code> 時，確認條件在你關心的環境是什麼值</td></tr>
+  <tr><td><strong>同一個類別被登記了不只一次</strong></td><td>專案有兩個啟動程式（例如網站與後台），各自登記 <code>DiscountService</code>，但給的 <code>VipRate</code> 不同。範例裡只有一個啟動程式</td><td>搜尋登記的地方時看完所有結果，確認你在追的是哪一個程式</td></tr>
+</table>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="tools">8. IDE 的四個動作</h2>
+<p>快捷鍵會依選用的 keymap 而不同，這裡只列動作名稱。在 IDE 的快捷鍵設定裡搜尋名稱，就能看到自己環境的按鍵。</p>
+<div class="table-wrap">
+<table>
+  <tr><th>動作</th><th>英文名稱</th><th>什麼時候用</th></tr>
+  <tr><td>移至定義</td><td>Go to Declaration／Definition</td><td>對照表 A、F。跳到這個名字宣告的地方。對介面的方法用，只會到介面</td></tr>
+  <tr><td>移至實作</td><td>Go to Implementation</td><td>對照表 B。列出實作這個介面的類別，只有一個時直接跳</td></tr>
+  <tr><td>尋找使用處</td><td>Find Usages／Find All References</td><td>往回追。列出所有用到這個名字的地方。對照表 D 的東西會找不到呼叫者</td></tr>
+  <tr><td>全文搜尋</td><td>Find in Files</td><td>對照表 D、E，以及找起點。IDE 跳不了的都靠它</td></tr>
+</table>
+</div>
+<p>另一個常用的是「回到上一個位置」（Navigate Back）。追進去之後要回到原本那一行，用它比自己找快。</p>
+
+<div class="callout ok">
+<p>📌 <strong>整頁濃縮成一張檢查表</strong></p>
+<ol>
+  <li>我要回答的問題是什麼</li>
+  <li>起點在哪（搜尋網址、字串、錯誤訊息）</li>
+  <li>這一行是哪一種：直接呼叫、介面、沒人呼叫、字串、擴充方法</li>
+  <li>是介面：登記在哪、登記時有沒有帶設定、登記了幾次、外面有沒有條件</li>
+  <li>是關卡：順序、套用範圍、排進去幾次</li>
+  <li>記下檔案與行號了嗎</li>
+  <li>到終點了嗎，還是已經能回答第 1 題了</li>
+  <li>哪幾段是親眼讀到或跑出來的，哪幾段是推測</li>
+</ol>
+</div>
+
+<nav class="footer-nav">
+  <span></span>
+  <a href="../index.html#concepts">回目錄（觀念庫）</a>
+  <span></span>
+</nav>
+
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="../assets/lesson.js"></script>
+</body>
+</html>

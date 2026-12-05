@@ -108,7 +108,8 @@ var topics = [
   { id: "csharp", title: "C# 語法", hint: "每一篇都是可以單獨執行的小程式，不需要專案也不需要資料庫。由上往下是建議的閱讀順序。" },
   { id: "http", title: "HTTP 與 Web", hint: "「起步」三篇之後的進階主題：Cookie、快取、編碼。" },
   { id: "data", title: "EF Core 與資料庫", hint: "LINQ 怎麼變成 SQL、查詢怎麼寫才對。" },
-  { id: "tools", title: "工具與整合", hint: "log、呼叫別人的 API、訊息佇列、即時推播、伺服器端快取。每一篇都能單獨讀。" }
+  { id: "tools", title: "工具與整合", hint: "log、呼叫別人的 API、訊息佇列、即時推播、伺服器端快取。每一篇都能單獨讀。" },
+  { id: "reading", title: "讀懂別人的程式", hint: "不是語法，是方法：打開不熟的專案時，怎麼找到想看的那一段。" }
 ];
 
 var lessons = [
@@ -281,7 +282,12 @@ var lessons = [
   { id: "server-cache", kind: "concept", topic: "tools", short: "伺服器端快取",
     title: "伺服器端快取：OutputCache、IMemoryCache、Redis", file: null,
     needs: ["03a", "03c", "04", "http-caching"], note: "選修，04 的延伸",
-    tags: ["快取", "Cache", "OutputCache", "AddOutputCache", "UseOutputCache", "EvictByTagAsync", "ResponseCache", "AddResponseCaching", "UseResponseCaching", "IMemoryCache", "IDistributedCache", "Redis", "HybridCache", "快取失效", "資料庫快取", "buffer pool", "執行計畫快取"] }
+    tags: ["快取", "Cache", "OutputCache", "AddOutputCache", "UseOutputCache", "EvictByTagAsync", "ResponseCache", "AddResponseCaching", "UseResponseCaching", "IMemoryCache", "IDistributedCache", "Redis", "HybridCache", "快取失效", "資料庫快取", "buffer pool", "執行計畫快取"] },
+
+  { id: "trace-code", kind: "concept", topic: "reading", short: "怎麼追 code",
+    title: "怎麼追 code（從一行程式找到它實際執行的地方）", file: "lessons/how-to-trace-code.html",
+    needs: ["cs-class", "03a"], note: "範例是單一檔案，不用動專案",
+    tags: ["追 code", "trace", "移至定義", "移至實作", "尋找使用處", "全文搜尋", "Go to Implementation", "Find Usages", "介面", "DI", "AddScoped", "Middleware", "UseMiddleware", "extension method", "擴充方法", "Call Stack", "呼叫堆疊", "Environment.StackTrace", "設定鍵", "讀別人的程式"] }
 ];
 
 var byId = {};
